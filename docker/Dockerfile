@@ -1,7 +1,12 @@
 # Dockerfile for cbus2ha
 # This bridges C-Bus PCI/CNI to Home Assistant via MQTT
 
-FROM alpine:3
+# Pinned to an Alpine minor line, not alpine:3. A rebuild re-pulls this tag,
+# so 3.24 still picks up 3.24.x security fixes, but a new minor (which brings
+# a new Python and new apk package versions, including paho-mqtt) is only
+# taken by editing this line. Before bumping, check the target release's
+# python3 and py3-paho-mqtt versions: cmqttd needs paho-mqtt 1.x.
+FROM alpine:3.24
 
 # Install required packages and Python dependencies
 RUN apk add --no-cache \
