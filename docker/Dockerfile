@@ -35,6 +35,17 @@ WORKDIR /app
 RUN pip3 install --no-cache-dir --break-system-packages --no-deps \
     --no-build-isolation .
 
+# Build-time smoke test. If the base or an apk package moves to something the
+# bridge can't run on, the build fails here. A failed build leaves the running
+# container in place, which is safer than replacing a working bridge with one
+# that crash-loops (every restart opens and closes the C-Bus tty). cmqttd
+# subclasses mqtt.Client with the 1.x callback API, so paho-mqtt 2.x is a
+# hard failure, not a warning.
+RUN python3 -c "import sys, paho.mqtt, serial, serial_asyncio, six, cbus.daemon.cmqttd; \
+v = paho.mqtt.__version__; print('python', sys.version.split()[0], 'paho-mqtt', v); \
+assert v.split('.')[0] == '1', 'cmqttd needs paho-mqtt 1.x, image has ' + v" \
+ && jq --version && bash -c true
+
 # Make run script executable
 RUN chmod a+x /app/run.sh
 
