@@ -95,7 +95,24 @@ class LinkRecoveryTest(unittest.IsolatedAsyncioTestCase):
     def test_tx_backlog_unknown_without_serial(self):
         self.transport.serial = None
         self.assertIsNone(self.handler.tx_backlog())
-        self.assertEqual('', self.handler._tx_backlog_note())
+        self.assertNotIn('bytes waiting', self.handler._tx_backlog_note())
+
+    def test_note_reports_rx_and_busy(self):
+        note = self.handler._tx_backlog_note()
+        self.assertIn('nothing received from the PCI yet', note)
+        self.assertIn("0 'cannot accept data' replies", note)
+        self.handler.data_received(b'+')
+        note = self.handler._tx_backlog_note()
+        self.assertIn('last byte from the PCI 0 s ago (1 bytes received', note)
+
+    async def test_cannot_accept_data_counted_and_warned_once(self):
+        with self.assertLogs('cbus.protocol.pciprotocol', 'WARNING') as logs:
+            self.handler.data_received(b'!')
+            self.handler.data_received(b'!')
+        self.assertEqual(2, self.handler.pci_busy_count)
+        self.assertEqual(1, len(logs.records))
+        self.assertIn("2 'cannot accept data' replies",
+                      self.handler._tx_backlog_note())
 
 
 if __name__ == '__main__':

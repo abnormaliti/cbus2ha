@@ -86,6 +86,12 @@ class PCIProtocol(CBusProtocol):
         self.last_rx_time = None  # type: Optional[float]
         # monotonic() time of the last pci_reset() sent to the PCI.
         self.last_reset_time = None  # type: Optional[float]
+        # Bytes received from the PCI since the connection was made, and the
+        # number of "cannot accept data" (!) replies. Both are counted from
+        # data already received, so reading them never talks to the device.
+        self.rx_bytes = 0
+        self.pci_busy_count = 0
+        self._pci_busy_logged_at = None  # type: Optional[float]
 
     def connection_made(self, transport: WriteTransport) -> None:
         """
@@ -102,6 +108,7 @@ class PCIProtocol(CBusProtocol):
 
     def data_received(self, data: bytes) -> None:
         self.last_rx_time = monotonic()
+        self.rx_bytes += len(data)
         super().data_received(data)
 
     def connection_lost(self, exc: Optional[Exception]) -> None:
@@ -296,7 +303,16 @@ class PCIProtocol(CBusProtocol):
         sends, not to data it recieves.
 
         """
-        logger.debug('recv: PCI cannot accept data')
+        self.pci_busy_count += 1
+        now = monotonic()
+        # Logged as a warning, at most once a minute, because a PCI that is
+        # being overrun is evidence for a later wedge.
+        if self._pci_busy_logged_at is None or now - self._pci_busy_logged_at >= 60:
+            self._pci_busy_logged_at = now
+            logger.warning(f'PCI cannot accept data ({self.pci_busy_count} '
+                           f'times since connect)')
+        else:
+            logger.debug('recv: PCI cannot accept data')
 
     def on_pci_power_up(self):
         """

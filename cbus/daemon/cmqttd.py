@@ -525,14 +525,29 @@ class CBusHandler(PCIProtocol):
 
     def _tx_backlog_note(self) -> str:
         """
-        Describes data the PCI has not taken yet, for log messages. A backlog
-        that keeps growing means the USB/serial device is not accepting data;
-        none means the PCI takes data but does not answer.
+        Describes the state of the link, for log messages, from data the
+        bridge already holds (nothing is read from the device):
+
+        * the bytes the PCI has not taken yet. A backlog that keeps growing
+          means the USB/serial device is not accepting data; none means the
+          PCI takes data but does not answer;
+        * how long ago the last byte arrived from the PCI and how many have
+          arrived since connect. Bytes still arriving while the backlog grows
+          means only the send direction has stopped;
+        * how many times the PCI replied that it cannot accept data.
         """
+        parts = []
         backlog = self.tx_backlog()
-        if backlog is None:
-            return ""
-        return f"; {backlog} bytes waiting to be sent to the PCI"
+        if backlog is not None:
+            parts.append(f"{backlog} bytes waiting to be sent to the PCI")
+        if self.last_rx_time is None:
+            parts.append("nothing received from the PCI yet")
+        else:
+            age = time.monotonic() - self.last_rx_time
+            parts.append(f"last byte from the PCI {age:.0f} s ago "
+                         f"({self.rx_bytes} bytes received since connect)")
+        parts.append(f"{self.pci_busy_count} 'cannot accept data' replies")
+        return "; " + "; ".join(parts)
 
     def _set_link_state(self, up: bool):
         """Record a link state change and publish it to Home Assistant."""
