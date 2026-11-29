@@ -18,7 +18,7 @@
 from __future__ import absolute_import
 from __future__ import print_function
 
-from asyncio import (CancelledError, Future, Lock, create_task,
+from asyncio import (CancelledError, Event, Future, Lock, create_task,
                      get_running_loop, run, sleep)
 from asyncio.transports import WriteTransport
 from datetime import datetime
@@ -58,6 +58,16 @@ from cbus.protocol.reset_packet import ResetPacket
 
 logger = logging.getLogger(__name__)
 
+# Gap between the frames of the PCI initialisation, and between the status
+# requests of a level sweep. The initialisation pacing (and sending it without
+# confirmation codes) follows Mitchell Johnson's Rust port, measured against a
+# real CNI: https://github.com/mitchell-johnson/cbus commit 8da27e9c
+# ("port deployed daemon behaviors proven against the real CNI", July 2026).
+# The PCI is still echoing in basic mode while it is initialised, and confirmed
+# init frames there caused a confirmation-retry storm.
+_INIT_SEND_DELAY = 0.1
+_STATUS_SEND_DELAY = 0.1
+
 __all__ = ['PCIProtocol']
 
 
@@ -92,6 +102,9 @@ class PCIProtocol(CBusProtocol):
         self.rx_bytes = 0
         self.pci_busy_count = 0
         self._pci_busy_logged_at = None  # type: Optional[float]
+        # Set once the paced initialisation has been sent; everything else
+        # waits for it so nothing is interleaved with the init frames.
+        self.init_done = Event()
 
     def connection_made(self, transport: WriteTransport) -> None:
         """
@@ -396,14 +409,26 @@ class PCIProtocol(CBusProtocol):
         which are then handled by _handle_extended_cal.
         """
         logger.info('Requesting current lighting levels from C-Bus network')
-        for block_start in range(0, 256, 32):
-            self._send(PointToMultipointPacket(sals=StatusRequestSAL(
-                child_application=Application.LIGHTING,
-                level_request=True,
-                group_address=block_start,
-            )))
+        packets = [PointToMultipointPacket(sals=StatusRequestSAL(
+            child_application=Application.LIGHTING,
+            level_request=True,
+            group_address=block_start,
+        )) for block_start in range(0, 256, 32)]
+        # Paced rather than back to back: the PCI receives more slowly than
+        # it sends (see on_pci_cannot_accept_data).
+        create_task(self._send_paced(packets, _STATUS_SEND_DELAY))
 
-    def send_link_probe(self) -> None:
+    async def _send_paced(self, packets, delay: float) -> None:
+        await self.init_done.wait()
+        for packet in packets:
+            try:
+                self._send(packet)
+            except Exception as e:
+                logger.error(f'Status request failed: {e}', exc_info=e)
+                return
+            await sleep(delay)
+
+    def send_link_probe(self) -> Optional[bytes]:
         """
         Sends a packet the PCI must acknowledge with a confirmation code, to
         check the PCI (and the link to it) is alive. Silence afterwards means
@@ -414,13 +439,12 @@ class PCIProtocol(CBusProtocol):
         back to a lighting level status request for group addresses 0-31.
         """
         if self._timesync_frequency:
-            self.clock_datetime()
-        else:
-            self._send(PointToMultipointPacket(sals=StatusRequestSAL(
-                child_application=Application.LIGHTING,
-                level_request=True,
-                group_address=0,
-            )))
+            return self.clock_datetime()
+        return self._send(PointToMultipointPacket(sals=StatusRequestSAL(
+            child_application=Application.LIGHTING,
+            level_request=True,
+            group_address=0,
+        )))
 
     async def _initial_level_sync(self) -> None:
         """
@@ -429,6 +453,7 @@ class PCIProtocol(CBusProtocol):
         reflects the live state of the network rather than last-known state.
         """
         await sleep(3.0)
+        await self.init_done.wait()
         try:
             self.request_level_status()
         except Exception as e:
@@ -515,6 +540,10 @@ class PCIProtocol(CBusProtocol):
         """
         Performs a full reset of the PCI.
 
+        The frames are sent by a task, 100 ms apart and without confirmation
+        codes (see _INIT_SEND_DELAY), and ``init_done`` is set when the last
+        one has gone. Returns the task.
+
         """
         # reset the PCI, disable MMI reports so we know when buttons are
         # pressed. (mmi toggle is 59g disable vs 79g enable)
@@ -523,39 +552,48 @@ class PCIProtocol(CBusProtocol):
         # device on the network.
 
         self.last_reset_time = monotonic()
+        self.init_done.clear()
+        return create_task(self._send_init_sequence())
 
-        # full system reset
-        for _ in range(3):
-            self._send(ResetPacket())
+    async def _send_init_sequence(self) -> None:
+        frames = [
+            # full system reset
+            ResetPacket(), ResetPacket(), ResetPacket(),
 
-        # serial user interface guide sect 10.2
-        # Set application address 1 to 38 (lighting)
-        # self._send('A3210038', encode=False, checksum=False)
-        self._send(DeviceManagementPacket(
-            checksum=False, parameter=0x21, value=0x38),
-            basic_mode=True)
+            # serial user interface guide sect 10.2
+            # Set application address 1 to 38 (lighting)
+            # self._send('A3210038', encode=False, checksum=False)
+            DeviceManagementPacket(
+                checksum=False, parameter=0x21, value=0x38),
 
-        # Interface options #3
-        # = 0x0E / 0000 1110
-        # 1: LOCAL_SAL
-        # 2: PUN - power-up notification
-        # 3: EXSTAT
-        # self._send('A342000E', encode=False, checksum=False)
-        self._send(DeviceManagementPacket(
-            checksum=False, parameter=0x42, value=0x0E),
-            basic_mode=True)
+            # Interface options #3
+            # = 0x0E / 0000 1110
+            # 1: LOCAL_SAL
+            # 2: PUN - power-up notification
+            # 3: EXSTAT
+            # self._send('A342000E', encode=False, checksum=False)
+            DeviceManagementPacket(
+                checksum=False, parameter=0x42, value=0x0E),
 
-        # Interface options #1
-        # = 0x59 / 0101 1001
-        # 0: CONNECT
-        # 3: SRCHK - strict checksum check
-        # 4: SMART
-        # 5: MONITOR
-        # 6: IDMON
-        # self._send('A3300059', encode=False, checksum=False)
-        self._send(DeviceManagementPacket(
-            checksum=False, parameter=0x30, value=0x59),
-            basic_mode=True)
+            # Interface options #1
+            # = 0x59 / 0101 1001
+            # 0: CONNECT
+            # 3: SRCHK - strict checksum check
+            # 4: SMART
+            # 6: IDMON
+            # (MONITOR, bit 5, is not set: 0x79 would set it.)
+            # self._send('A3300059', encode=False, checksum=False)
+            DeviceManagementPacket(
+                checksum=False, parameter=0x30, value=0x59),
+        ]
+        try:
+            for frame in frames:
+                self._send(frame, confirmation=False, basic_mode=True)
+                await sleep(_INIT_SEND_DELAY)
+        except Exception as e:
+            logger.error(f'PCI initialisation failed: {e}', exc_info=e)
+        finally:
+            self.init_done.set()
 
     def identify(self, unit_address, attribute):
         """
@@ -701,6 +739,7 @@ class PCIProtocol(CBusProtocol):
         if frequency <= 0:
             return
 
+        await self.init_done.wait()
         while True:
             try:
                 self.clock_datetime()

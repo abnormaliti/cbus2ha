@@ -34,7 +34,9 @@ except ImportError:
     async def create_serial_connection(*_, **__):
         raise ImportError('Serial device support requires pyserial-asyncio')
 
-from cbus.common import MIN_GROUP_ADDR, MAX_GROUP_ADDR, check_ga, Application
+from cbus.common import (MIN_GROUP_ADDR, MAX_GROUP_ADDR, CONFIRMATION_CODES,
+                         check_ga, Application)
+from cbus.daemon.flow import FlowControl
 from cbus.paho_asyncio import AsyncioHelper
 from cbus.protocol.pciprotocol import PCIProtocol
 from cbus.toolkit.cbz import CBZ
@@ -168,6 +170,7 @@ class QueuedCommand:
     retry_count: int = 0
     max_retries: int = 3
     is_retry: bool = False  # True if this is a retry (for priority)
+    not_before: float = 0  # monotonic() time before which a retry isn't sent
     mqtt_state_update: Optional[dict] = None  # State to publish to HA after success
 
 
@@ -196,10 +199,17 @@ class CBusHandler(PCIProtocol):
         self.queue_lock = None  # Will be initialized as asyncio.Lock when loop is available
         self._queue_running = False
 
+        # Pacing of commands from the PCI's own responses (cbus/daemon/flow.py)
+        self.flow = FlowControl()
+
         # Link monitor
         self.link_check_interval = link_check_interval  # 0 = disabled
         self.link_up = True  # False once the PCI stops answering probes
         self.link_monitor_task = None
+        # monotonic() time of the last confirmation of anything we sent, and
+        # the confirmation code of the probe in flight.
+        self.last_confirmation_time = None  # type: Optional[float]
+        self._probe_code = None  # type: Optional[bytes]
 
 
     def on_lighting_group_ramp(self, source_addr, group_addr, duration, level):
@@ -260,17 +270,25 @@ class CBusHandler(PCIProtocol):
         super().connection_made(transport)
         self.start_link_monitor()
 
-    def data_received(self, data: bytes) -> None:
-        """Any data from the PCI proves the link is alive."""
-        was_down = not self.link_up
-        super().data_received(data)
-        if was_down:
-            self._set_link_state(True)
-            # States may have changed while the link was down - resync HA
-            try:
-                self.request_level_status()
-            except Exception as e:
-                logger.error(f"Level sync after link recovery failed: {e}", exc_info=e)
+    def _get_confirmation_code(self):
+        """
+        Skips codes still awaiting a confirmation (and the probe's), so a late
+        reply can't be matched to the wrong command once the 20 codes wrap.
+        From Warren2006's fork: https://github.com/Warren2006/cbus2ha commit
+        61ea3079 (October 2026).
+        """
+        code = super()._get_confirmation_code()
+        for _ in range(len(CONFIRMATION_CODES) - 1):
+            if code not in self.pending_confirmations and code != self._probe_code:
+                break
+            code = super()._get_confirmation_code()
+        return code
+
+    def on_pci_cannot_accept_data(self):
+        super().on_pci_cannot_accept_data()
+        change = self.flow.on_busy(time.monotonic())
+        if change:
+            logger.info(f"Flow control: {change}; pausing commands for 250 ms")
 
     def connection_lost(self, exc: Optional[Exception]) -> None:
         """Called when CBUS connection is lost - stop queue system."""
@@ -326,108 +344,134 @@ class CBusHandler(PCIProtocol):
             logger.error(f"Error sending command GA {cmd.group_addr} {cmd.command_type}: {e}", exc_info=e)
             return None
 
+    def _next_ready_retry(self, now: float) -> Optional[QueuedCommand]:
+        """The oldest retry whose backoff has passed, removed from the queue."""
+        for cmd in self.retry_queue:
+            if cmd.not_before <= now:
+                self.retry_queue.remove(cmd)
+                return cmd
+        return None
+
+    def _schedule_retry(self, cmd: QueuedCommand, why: str) -> None:
+        cmd.retry_count += 1
+        cmd.is_retry = True
+        cmd.confirmation_code = None
+        cmd.timestamp = 0
+        delay = self.flow.retry_delay(cmd.retry_count)
+        cmd.not_before = time.monotonic() + delay
+        self.retry_queue.append(cmd)
+        logger.info(f"Scheduling {why} retry {cmd.retry_count}/{cmd.max_retries} "
+                    f"for GA {cmd.group_addr} in {delay:.1f} s")
+
     async def _queue_processor(self):
         """
-        Processes commands from the queue with 100ms rate limiting.
-        Prioritizes retries over new commands.
+        Sends queued commands to the PCI, retries first, when flow control
+        allows (cbus/daemon/flow.py: a window of commands awaiting
+        confirmation, at least 100 ms apart, paused after a "!").
+
+        While the link is down a command is dropped rather than sent: the PCI
+        isn't taking data, so it would only queue behind the backlog and fire
+        late, or never. Adapted from Warren2006's fork, which discards queued
+        commands when the C-Bus connection drops:
+        https://github.com/Warren2006/cbus2ha commit 61ea3079.
         """
         self._queue_running = True
         logger.info("Queue processor started")
-        
+
         # Ensure lock is initialized
         if self.queue_lock is None:
             from asyncio import Lock
             self.queue_lock = Lock()
-        
+
         while self._queue_running:
             try:
-                # Check retry queue first (priority)
-                if self.retry_queue:
-                    cmd = self.retry_queue.popleft()
+                now = time.monotonic()
+                if (not self.init_done.is_set()
+                        or not self.flow.can_send(now, len(self.pending_confirmations))):
+                    await sleep(0.02)
+                    continue
+
+                cmd = self._next_ready_retry(now)
+                if cmd is not None:
                     logger.info(f"Processing retry {cmd.retry_count}/{cmd.max_retries} for GA {cmd.group_addr}: {cmd.command_type}")
                 else:
-                    # Get next command from main queue (non-blocking)
                     try:
                         cmd = self.command_queue.get_nowait()
                     except QueueEmpty:
-                        # No commands, wait a bit before checking again
-                        await sleep(0.1)
+                        await sleep(0.05)
                         continue
-                
+
+                if not self.link_up:
+                    logger.warning(f"Dropping command GA {cmd.group_addr} {cmd.command_type}: "
+                                   f"the C-Bus link is down")
+                    continue
+
                 # Send command to CBUS (synchronous call)
                 confirmation_code = self._send_queued_command(cmd)
-                
+                self.flow.sent(time.monotonic())
+
                 if confirmation_code:
                     # Track for confirmation matching
                     async with self.queue_lock:
                         cmd.confirmation_code = confirmation_code
-                        cmd.timestamp = time.time()
+                        cmd.timestamp = time.monotonic()
                         self.pending_confirmations[confirmation_code] = cmd
-                    
+
                     logger.debug(f"Sent command GA {cmd.group_addr} {cmd.command_type}, waiting for confirmation {confirmation_code!r}")
                 else:
                     # No confirmation requested or error
                     logger.warning(f"Command GA {cmd.group_addr} {cmd.command_type} returned no confirmation code")
                     # Treat as immediate failure, retry if possible
                     if cmd.retry_count < cmd.max_retries:
-                        cmd.retry_count += 1
-                        cmd.is_retry = True
-                        self.retry_queue.append(cmd)
+                        self._schedule_retry(cmd, "send")
                     else:
                         logger.error(f"Command GA {cmd.group_addr} {cmd.command_type} failed after {cmd.max_retries} attempts (no confirmation)")
-                
-                # Wait 100ms before next command (rate limiting)
-                await sleep(0.1)
-                
+
             except Exception as e:
                 logger.error(f"Queue processor error: {e}", exc_info=e)
                 await sleep(0.1)
-        
+
         logger.info("Queue processor stopped")
 
     async def _timeout_watchdog(self):
         """
-        Monitors pending confirmations and retries commands that timeout.
-        Runs every 50ms to check for 250ms timeouts.
+        Retries commands whose confirmation hasn't arrived within the flow
+        controller's timeout: 2.5 x the measured confirmation latency,
+        between 0.5 s and 2 s (cbus/daemon/flow.py). Checks every 50 ms.
         """
         logger.info("Timeout watchdog started")
-        
+
         if self.queue_lock is None:
             from asyncio import Lock
             self.queue_lock = Lock()
-        
+
         while self._queue_running:
             await sleep(0.05)  # Check every 50ms
-            
-            current_time = time.time()
+
+            current_time = time.monotonic()
+            limit = self.flow.timeout()
             timed_out = []
-            
+
             async with self.queue_lock:
                 for conf_code, cmd in list(self.pending_confirmations.items()):
-                    # If no confirmation received within 250ms
-                    if current_time - cmd.timestamp > 0.25:
+                    if current_time - cmd.timestamp > limit:
                         timed_out.append((conf_code, cmd))
-            
+                        del self.pending_confirmations[conf_code]
+
             # Handle timeouts outside the lock
             for conf_code, cmd in timed_out:
-                logger.info(f"Confirmation timeout for GA {cmd.group_addr} {cmd.command_type} (code {conf_code!r})")
-                
-                async with self.queue_lock:
-                    if conf_code in self.pending_confirmations:
-                        del self.pending_confirmations[conf_code]
-                
-                # Retry if possible
+                logger.info(f"Confirmation timeout for GA {cmd.group_addr} {cmd.command_type} "
+                            f"(code {conf_code!r}, {limit:.2f} s)")
+                change = self.flow.on_timeout()
+                if change:
+                    logger.info(f"Flow control: {change}")
+
                 if cmd.retry_count < cmd.max_retries:
-                    cmd.retry_count += 1
-                    cmd.is_retry = True
-                    cmd.confirmation_code = None
-                    cmd.timestamp = 0
-                    self.retry_queue.append(cmd)
-                    logger.info(f"Scheduling timeout retry {cmd.retry_count}/{cmd.max_retries} for GA {cmd.group_addr}")
+                    self._schedule_retry(cmd, "timeout")
                 else:
                     logger.error(f"Command GA {cmd.group_addr} {cmd.command_type} timed out after {cmd.max_retries} retries")
                     # Don't update Home Assistant state
-        
+
         logger.info("Timeout watchdog stopped")
 
     def start_queue_system(self):
@@ -472,30 +516,37 @@ class CBusHandler(PCIProtocol):
 
     async def _link_monitor(self):
         """
-        Detects a PCI that has gone silent.
-        When nothing has been received for link_check_interval seconds, sends a
-        probe the PCI must acknowledge. After _LINK_PROBE_FAILURES unanswered
+        Detects a PCI that has stopped taking our data.
+
+        The evidence is a confirmation of something we sent, not just any
+        received byte: wall-switch traffic can keep arriving while the send
+        direction is dead. The idea is from Warren2006's fork, which matches
+        the probe's own confirmation code
+        (https://github.com/Warren2006/cbus2ha commit 61ea3079); here any
+        confirmation arriving after the probe counts. When nothing
+        has been confirmed for link_check_interval seconds, the monitor sends
+        a probe the PCI must confirm. After _LINK_PROBE_FAILURES unanswered
         probes in a row the link is marked down, which makes every entity
-        unavailable in Home Assistant. Any data received marks it up again.
+        unavailable in Home Assistant. The next confirmation marks it up.
         """
         failures = 0
         while True:
             await sleep(self.link_check_interval)
 
-            last_rx = self.last_rx_time
-            if last_rx is not None and time.monotonic() - last_rx < self.link_check_interval:
+            last_conf = self.last_confirmation_time
+            if last_conf is not None and time.monotonic() - last_conf < self.link_check_interval:
                 failures = 0
                 continue
 
             probe_time = time.monotonic()
             try:
-                self.send_link_probe()
+                self._probe_code = self.send_link_probe()
             except Exception as e:
                 logger.warning(f"Could not send link probe: {e}")
             await sleep(_LINK_PROBE_WAIT)
 
-            last_rx = self.last_rx_time
-            if last_rx is not None and last_rx >= probe_time:
+            last_conf = self.last_confirmation_time
+            if last_conf is not None and last_conf >= probe_time:
                 failures = 0
                 continue
 
@@ -504,7 +555,25 @@ class CBusHandler(PCIProtocol):
             if failures >= _LINK_PROBE_FAILURES:
                 self._set_link_state(False)
                 if (failures - _LINK_PROBE_FAILURES) % _LINK_REINIT_EVERY == 0:
-                    self.reinitialise_pci(f"{failures} probes unanswered")
+                    self._reinitialise_if_taking_data(failures)
+
+    def _reinitialise_if_taking_data(self, failures: int):
+        """
+        Re-initialises a silent PCI, unless data is still waiting to be sent
+        to it. A backlog means the USB/serial side itself has stopped taking
+        data: a re-init can't reach the PCI and only adds to the queue (as
+        Warren2006 pointed out about this fork). In the ten wedges since
+        October 2026 in which it ran, a re-init never cleared one; only a
+        USB-level reset did.
+        A PCI that rebooted, by contrast, leaves no backlog.
+        """
+        if self.tx_backlog():
+            logger.warning(f"Not re-initialising the PCI ({failures} probes unanswered): "
+                           f"the USB/serial side is not taking data, so a re-init would only "
+                           f"add to the queue; recovery needs a USB-level reset"
+                           f"{self._tx_backlog_note()}")
+            return
+        self.reinitialise_pci(f"{failures} probes unanswered")
 
     def reinitialise_pci(self, reason: str):
         """
@@ -547,6 +616,7 @@ class CBusHandler(PCIProtocol):
             parts.append(f"last byte from the PCI {age:.0f} s ago "
                          f"({self.rx_bytes} bytes received since connect)")
         parts.append(f"{self.pci_busy_count} 'cannot accept data' replies")
+        parts.append(f"flow control {self.flow.describe()}")
         return "; " + "; ".join(parts)
 
     def _set_link_state(self, up: bool):
@@ -574,7 +644,20 @@ class CBusHandler(PCIProtocol):
         """
         # Call parent first (for logging)
         super().on_confirmation(code, success)
-        
+
+        # Any confirmation proves the PCI is taking our data.
+        now = time.monotonic()
+        self.last_confirmation_time = now
+        if code == self._probe_code:
+            self._probe_code = None
+        if not self.link_up:
+            self._set_link_state(True)
+            # States may have changed while the link was down - resync HA
+            try:
+                self.request_level_status()
+            except Exception as e:
+                logger.error(f"Level sync after link recovery failed: {e}", exc_info=e)
+
         # Match confirmation to pending command
         async def handle_confirmation():
             if self.queue_lock is None:
@@ -590,7 +673,12 @@ class CBusHandler(PCIProtocol):
                 
                 cmd = self.pending_confirmations[code]
                 del self.pending_confirmations[code]
-            
+
+            # Positive or negative, the PCI answered: a latency sample.
+            change = self.flow.on_confirmation(now - cmd.timestamp)
+            if change:
+                logger.info(f"Flow control: {change}")
+
             if success:
                 # Command succeeded - update Home Assistant state
                 logger.info(f"Command confirmed: GA {cmd.group_addr} {cmd.command_type} (confirmation {code!r})")
@@ -613,13 +701,7 @@ class CBusHandler(PCIProtocol):
                 logger.info(f"Command failed: GA {cmd.group_addr} {cmd.command_type} (confirmation {code!r})")
                 
                 if cmd.retry_count < cmd.max_retries:
-                    cmd.retry_count += 1
-                    cmd.is_retry = True
-                    cmd.confirmation_code = None
-                    cmd.timestamp = 0
-                    # Add to retry queue (priority)
-                    self.retry_queue.append(cmd)
-                    logger.info(f"Scheduling retry {cmd.retry_count}/{cmd.max_retries} for GA {cmd.group_addr}")
+                    self._schedule_retry(cmd, "failed-command")
                 else:
                     logger.error(f"Command GA {cmd.group_addr} {cmd.command_type} failed after {cmd.max_retries} retries")
                     # Don't update Home Assistant state - it stays as-is

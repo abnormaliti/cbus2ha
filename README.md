@@ -23,6 +23,7 @@ This fork includes extensive enhancements for Home Assistant:
 - **Home Assistant Addon**: Complete addon packaging with configuration UI
 - **Enhanced Device Types**: Support for switches, binary sensors, and non-dimmable lights
 - **Queue System**: Reliable command delivery with confirmation matching and retry logic
+- **Flow Control**: Commands are paced by the PCI's own confirmations: a small window of commands in flight, a timeout from the measured confirmation latency, retries backed off over 1, 2 and 4 s, and a pause when the PCI says it can't accept data. The design and its numbers come from [Mitchell Johnson's Rust port](https://github.com/mitchell-johnson/cbus)
 - **Improved MQTT Discovery**: Better state management and Home Assistant 2025.3+ compatibility
 - **Color Mode Support**: Proper `color_mode` implementation for dimmable and non-dimmable lights
 - **Ramp-Down Fix**: Fixed transition time handling for lights ramping to off
@@ -31,6 +32,13 @@ This fork includes extensive enhancements for Home Assistant:
 - **PCI Re-initialisation**: Sets up a rebooted or silent PCI again without a restart
 - **MQTT Reconnect**: Reconnects automatically after the broker restarts
 - **Clean Shutdown**: Handles SIGTERM instead of being force-killed on stop
+
+### Ideas from Other Forks
+
+Thank you to these authors, whose work we learned from and adapted:
+
+- **Mitchell Johnson**, [mitchell-johnson/cbus](https://github.com/mitchell-johnson/cbus) (a Rust port, measured against a real CNI): the ack-clocked flow control in `cbus/daemon/flow.py` (commits `ef784d41`, `afeacf75`, `de373c5e`), and sending the PCI initialisation paced and without confirmation codes (commit `8da27e9c`)
+- **Warren2006**, [Warren2006/cbus2ha](https://github.com/Warren2006/cbus2ha): a link probe that only a confirmation answers, skipping confirmation codes still in use, and discarding queued commands when the link is lost (commit `61ea3079`); also the observation that re-initialising a PCI the serial port isn't delivering to only grows the queue
 
 ## Installation
 
